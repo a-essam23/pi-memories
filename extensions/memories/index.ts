@@ -1073,10 +1073,45 @@ function textResult(text: string) {
   return { content: [{ type: "text" as const, text }], details: undefined };
 }
 
+type ServiceRequest = {
+  id: string;
+  action: string;
+  conversationText: string;
+  model: ScanModel;
+  reasoning?: ThinkingLevel;
+};
+
+// The handoff extension asks for these over pi.events.
+const SERVICE_ACTIONS: Record<string, (ctx: ExtensionContext, request: ServiceRequest) => Promise<object>> = {
+  list: async (ctx) => {
+    reloadAll(ctx.cwd);
+    return { memories: allMemories() };
+  },
+  "scan-text": async (ctx, { model, conversationText, reasoning }) => {
+    const result = await scanConversationForMemories({ ctx, model, conversationText, reasoning });
+    return result ?? { savedCount: 0, candidateCount: 0, cancelled: true };
+  },
+};
+
 export default function (pi: ExtensionAPI) {
   // ── Session lifecycle ──────────────────────────────────────────────────
 
+  let sessionCtx: ExtensionContext | undefined;
+
+  pi.events.on("memories:request:v2", async (raw) => {
+    const request = raw as ServiceRequest;
+    const respond = (response: object) => pi.events.emit(`memories:response:${request.id}`, response);
+    try {
+      const action = SERVICE_ACTIONS[request.action];
+      if (!action || !sessionCtx) throw new Error(`Cannot run memories action "${request.action}"`);
+      respond({ ok: true, ...(await action(sessionCtx, request)) });
+    } catch (error) {
+      respond({ ok: false, error: (error as Error).message });
+    }
+  });
+
   pi.on("session_start", async (_event, ctx) => {
+    sessionCtx = ctx;
     sessionNewCount = 0;
     reloadAll(ctx.cwd);
     refreshStatus(ctx);
