@@ -27,196 +27,160 @@ import {
   getAgentDir,
   getSettingsListTheme,
   serializeConversation,
+  withFileMutationQueue,
   type ExtensionAPI,
   type ExtensionCommandContext,
   type ExtensionContext,
   type SessionEntry,
   type Theme,
 } from "@earendil-works/pi-coding-agent";
-import { completeSimple, StringEnum, type Message, type ProviderHeaders, type ThinkingLevel } from "@earendil-works/pi-ai";
+import { StringEnum, type AssistantMessage, type Message, type ThinkingLevel } from "@earendil-works/pi-ai";
 import { Container, Key, matchesKey, type SettingItem, SettingsList, Text, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
+  MEMORY_SAVE_GUIDELINES,
+  MEMORY_SCAN_SYSTEM_PROMPT,
+  SCOPE_LABELS,
+  SEARCH_STOPWORDS,
+  SEARCH_TECH_TOKENS,
+} from "./constants.ts";
+import {
   isGlobalMemoryDisabled,
   loadMemorySettings,
   setGlobalMemoryDisabled,
   type MemorySettings,
 } from "./settings.ts";
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// Types
-// ═══════════════════════════════════════════════════════════════════════════════
-
-interface Memory {
-  id: string; // "global:<uuid>" | "local:<uuid>"
-  content: string;
-  key?: string;
-  type: "core" | "regular";
-  timestamp: string;
-}
-
-type MemoryScope = "global" | "local";
-
-type MemoryType = "core" | "regular";
-
-interface MemoryCandidate {
-  content: string;
-  key?: string;
-  type: MemoryType;
-  scope: MemoryScope;
-  rationale?: string;
-}
+import type {
+  Memory,
+  MemoryCandidate,
+  MemoryChanges,
+  MemoryDraft,
+  MemoryScope,
+  MemorySelectionParams,
+  MemoryType,
+} from "./types.ts";
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // Storage
 // ═══════════════════════════════════════════════════════════════════════════════
 
-const GLOBAL_FILE = path.join(getAgentDir(), "configs", "memories.json");
+const MEMORY_FILES: Record<MemoryScope, (cwd: string) => string> = {
+  global: () => path.join(getAgentDir(), "configs", "memories.json"),
+  local: (cwd) => path.join(cwd, ".pi", "memories.json"),
+};
 
-function localFile(cwd: string): string {
-  return path.join(cwd, ".pi", "memories.json");
-}
+let cache: Record<MemoryScope, Memory[]> = { global: [], local: [] };
+let memorySettings: MemorySettings = { disabledGlobalMemoryIds: [] };
+let sessionNewCount = 0; // memories added this session
 
-function loadMemories(filePath: string): Memory[] {
+function readMemoryFile(filePath: string): Memory[] {
+  if (!fs.existsSync(filePath)) return [];
+  let memories: unknown;
   try {
-    if (!fs.existsSync(filePath)) return [];
-    const raw = JSON.parse(fs.readFileSync(filePath, "utf-8"));
-    if (!Array.isArray(raw)) return [];
-    return raw as Memory[];
-  } catch {
-    return [];
+    memories = JSON.parse(fs.readFileSync(filePath, "utf-8"));
+  } catch (error) {
+    throw new Error(`Could not read ${filePath}: ${(error as Error).message}`);
   }
+  if (!Array.isArray(memories)) throw new Error(`${filePath} does not hold a list of memories`);
+  return memories as Memory[];
 }
 
-function saveMemories(filePath: string, memories: Memory[]): void {
-  try {
-    const dir = path.dirname(filePath);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+function reloadAll(cwd: string): void {
+  cache = {
+    global: readMemoryFile(MEMORY_FILES.global(cwd)),
+    local: readMemoryFile(MEMORY_FILES.local(cwd)),
+  };
+  memorySettings = loadMemorySettings(cwd);
+}
+
+async function changeMemories<T>(cwd: string, scope: MemoryScope, change: (memories: Memory[]) => T): Promise<T> {
+  const filePath = MEMORY_FILES[scope](cwd);
+  return withFileMutationQueue(filePath, async () => {
+    reloadAll(cwd);
+    const memories = cache[scope];
+    const result = change(memories);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.writeFileSync(filePath, JSON.stringify(memories, null, 2), "utf-8");
-  } catch (err) {
-    // Non-fatal — memory persistence is best-effort
-    console.error("[memories] Failed to save:", err);
-  }
+    return result;
+  });
 }
 
 function makeId(scope: MemoryScope): string {
   return `${scope}:${randomUUID()}`;
 }
 
-function parseId(id: string): { scope: MemoryScope; uuid: string } | null {
-  const m = id.match(/^(global|local):(.+)$/);
-  if (!m) return null;
-  return { scope: m[1] as MemoryScope, uuid: m[2] };
-}
-
-// Dice coefficient on character bigrams for fuzzy matching
-function bigrams(s: string): Set<string> {
-  const b = new Set<string>();
-  for (let i = 0; i < s.length - 1; i++) b.add(s.slice(i, i + 2));
-  return b;
-}
-
-function diceCoefficient(a: string, b: string): number {
-  if (a === b) return 1;
-  if (a.includes(b) || b.includes(a)) return 0.9;
-  const ba = bigrams(a);
-  const bb = bigrams(b);
-  if (ba.size === 0 && bb.size === 0) return 0;
-  let overlap = 0;
-  for (const bg of ba) if (bb.has(bg)) overlap++;
-  return (2 * overlap) / (ba.size + bb.size);
-}
-
-const MEMORY_SAVE_GUIDELINES = [
-  "The memory system primarily remembers the user and durable assistant behavior, not repository state.",
-  "Save only high-confidence information that changes future assistant behavior and is not available in code, repository instructions, canonical project docs, skills, or git history.",
-  "Treat repository-declared canonical sources as authoritative, including RULES.md, AGENTS.md, append instruction files, skill files, and architecture, bug, roadmap, or plan documents when present; never duplicate them.",
-  "Project rules belong in RULES.md or AGENTS.md; architecture, product, and roadmap decisions belong in project docs; reusable framework gotchas belong in skills; resolved defects belong in bug documentation.",
-  "Never save architecture descriptions, implementation plans or status, file paths, source-code recipes, build instructions, temporary decisions, resolved bug histories, or duplicated project rules.",
-  "Memories must be extremely concise — one short sentence at most.",
-  'Use type "core" only for global user preferences or facts that should affect every project; use "regular" for rare project-specific exceptions that are not documented elsewhere.',
-  'Use scope "global" for user-wide facts and "local" for project-specific facts.',
-  "Check existing memories and canonical project sources before saving. Do not create duplicates.",
-  "If the correct destination is unclear, do not save a memory.",
-];
-
-type MemoryScopeFilter = "global" | "local" | "both";
-type MemoryTypeFilter = "core" | "regular" | "both";
-
-interface MemorySelectionParams {
-  ids?: string[];
-  keys?: string[];
-  slugs?: string[];
-  key?: string;
-  query?: string;
-  scope?: MemoryScopeFilter;
-  type?: MemoryTypeFilter;
-  limit?: number;
-}
-
 function scopeOf(memory: Memory): MemoryScope {
   return memory.id.startsWith("global:") ? "global" : "local";
 }
 
-const SEARCH_STOPWORDS = new Set([
-  "a",
-  "an",
-  "and",
-  "are",
-  "as",
-  "at",
-  "be",
-  "but",
-  "by",
-  "can",
-  "did",
-  "do",
-  "does",
-  "for",
-  "from",
-  "had",
-  "has",
-  "have",
-  "how",
-  "i",
-  "if",
-  "in",
-  "is",
-  "it",
-  "me",
-  "my",
-  "of",
-  "on",
-  "or",
-  "our",
-  "that",
-  "the",
-  "their",
-  "this",
-  "to",
-  "was",
-  "we",
-  "were",
-  "what",
-  "when",
-  "where",
-  "why",
-  "with",
-  "you",
-  "your",
-  "should",
-  "about",
-  "only",
-  "one",
-  "thing",
-  "stuff",
-  "issue",
-]);
+function scopeFromId(id: string): MemoryScope {
+  const scope = id.match(/^(global|local):./)?.[1];
+  if (!scope) throw new Error(`Invalid memory ID "${id}". IDs look like "global:<uuid>" or "local:<uuid>".`);
+  return scope as MemoryScope;
+}
 
-const SEARCH_TECH_TOKENS = new Set(["db", "go", "hx", "id", "js", "ui", "ux", "x"]);
+function indexOfMemory(memories: Memory[], id: string): number {
+  const index = memories.findIndex((memory) => memory.id === id);
+  if (index === -1) throw new Error(`Memory "${id}" not found.`);
+  return index;
+}
+
+async function addMemory(ctx: ExtensionContext, draft: MemoryDraft): Promise<Memory> {
+  const memory: Memory = {
+    id: makeId(draft.scope),
+    content: draft.content.trim(),
+    key: draft.key?.trim() || undefined,
+    type: draft.type,
+    timestamp: new Date().toISOString(),
+  };
+  await changeMemories(ctx.cwd, draft.scope, (memories) => {
+    assertValidMemory(memory);
+    assertNotDuplicate(memory);
+    memories.push(memory);
+  });
+  sessionNewCount++;
+  refreshStatus(ctx);
+  return memory;
+}
+
+async function updateMemory(cwd: string, id: string, changes: MemoryChanges): Promise<Memory> {
+  return changeMemories(cwd, scopeFromId(id), (memories) => {
+    const index = indexOfMemory(memories, id);
+    const updated: Memory = { ...memories[index]!, ...changes };
+    assertValidMemory(updated);
+    if (changes.content !== undefined || changes.key !== undefined) assertNotDuplicate(updated);
+    memories[index] = updated;
+    return updated;
+  });
+}
+
+async function removeMemory(cwd: string, id: string): Promise<Memory> {
+  const removed = await changeMemories(cwd, scopeFromId(id), (memories) => {
+    const [memory] = memories.splice(indexOfMemory(memories, id), 1);
+    return memory!;
+  });
+  setGlobalMemoryDisabled(cwd, id, false);
+  return removed;
+}
+
+async function moveMemory(cwd: string, id: string, toScope: MemoryScope): Promise<Memory> {
+  const moved = await changeMemories(cwd, toScope, (memories) => {
+    const source = cache[scopeFromId(id)];
+    const copy: Memory = { ...source[indexOfMemory(source, id)]!, id: makeId(toScope) };
+    assertValidMemory(copy);
+    memories.push(copy);
+    return copy;
+  });
+  await removeMemory(cwd, id);
+  return moved;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Search and duplicates
+// ═══════════════════════════════════════════════════════════════════════════════
 
 function normalizeSearchText(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
@@ -230,12 +194,20 @@ function queryTokens(query?: string): string[] {
   return [...new Set(tokens)];
 }
 
+function bigrams(text: string): Set<string> {
+  const pairs = new Set<string>();
+  for (let i = 0; i < text.length - 1; i++) pairs.add(text.slice(i, i + 2));
+  return pairs;
+}
+
+// Dice coefficient on character bigrams
 function diceSimilarity(a: string, b: string): number {
+  if (a === b) return 1;
   const left = bigrams(a);
   const right = bigrams(b);
   if (left.size === 0 || right.size === 0) return 0;
   let overlap = 0;
-  for (const item of left) if (right.has(item)) overlap++;
+  for (const pair of left) if (right.has(pair)) overlap++;
   return (2 * overlap) / (left.size + right.size);
 }
 
@@ -286,17 +258,16 @@ function memorySearchScore(memory: Memory, tokens: string[]): number {
   return score + coverage * 3 + matched * 0.35;
 }
 
-function selectMemories(params: MemorySelectionParams): Memory[] {
+function selectMemories(params: MemorySelectionParams): { results: Memory[]; total: number } {
   const scope = params.scope ?? "both";
   const type = params.type ?? "both";
   const limit = params.limit ?? 0; // 0 = no limit
   const ids = new Set(params.ids ?? []);
-  const keys = new Set([...(params.keys ?? []), ...(params.slugs ?? []), ...(params.key ? [params.key] : [])]);
+  const keys = new Set(params.keys ?? []);
   const tokens = queryTokens(params.query);
 
-  let candidates = allMemories().filter((memory) => {
-    const memoryScope = scopeOf(memory);
-    if (scope !== "both" && memoryScope !== scope) return false;
+  let matches = allMemories().filter((memory) => {
+    if (scope !== "both" && scopeOf(memory) !== scope) return false;
     if (type !== "both" && memory.type !== type) return false;
     if (ids.size > 0 || keys.size > 0) {
       return ids.has(memory.id) || (memory.key !== undefined && keys.has(memory.key));
@@ -305,71 +276,50 @@ function selectMemories(params: MemorySelectionParams): Memory[] {
   });
 
   if (tokens.length > 0) {
-    const scored = candidates
+    matches = matches
       .map((memory) => ({ memory, score: memorySearchScore(memory, tokens) }))
-      .filter((entry) => entry.score >= 0);
-    scored.sort((a, b) => b.score - a.score);
-    candidates = scored.map((entry) => entry.memory);
+      .filter((entry) => entry.score >= 0)
+      .sort((a, b) => b.score - a.score)
+      .map((entry) => entry.memory);
   } else {
-    candidates.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+    matches.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
   }
 
-  return limit > 0 ? candidates.slice(0, limit) : candidates;
-}
-
-function selectWithLimit(params: MemorySelectionParams): { results: Memory[]; total: number } {
-  const matches = selectMemories({ ...params, limit: 0 });
-  const limit = params.limit ?? 0;
-  return {
-    results: limit > 0 ? matches.slice(0, limit) : matches,
-    total: matches.length,
-  };
+  return { results: limit > 0 ? matches.slice(0, limit) : matches, total: matches.length };
 }
 
 function memoryKey(memory: Memory): string {
   return memory.key ?? memory.id;
 }
 
-function findDuplicateMemory(
-  candidate: { content: string; key?: string },
-  memories: Memory[],
-  excludeID?: string,
-): Memory | undefined {
+function findDuplicateMemory(candidate: { content: string; key?: string }, memories: Memory[]): Memory | undefined {
   const candidateText = candidate.content.trim().toLowerCase();
   return memories.find((memory) => {
-    if (memory.id === excludeID) return false;
     if (candidate.key && memory.key === candidate.key) return true;
-    return diceCoefficient(candidateText, memory.content.trim().toLowerCase()) >= 0.82;
+    return diceSimilarity(candidateText, memory.content.trim().toLowerCase()) >= 0.82;
   });
 }
 
-function isDuplicateMemoryCandidate(candidate: MemoryCandidate, memories: Memory[]): boolean {
-  return findDuplicateMemory(candidate, memories) !== undefined;
-}
-
-function assertMemoryWrite(params: {
-  content: string;
-  key?: string;
-  type: MemoryType;
-  scope: MemoryScope;
-}, excludeID?: string): void {
-  if (params.type === "core" && params.scope !== "global") {
+function assertValidMemory(memory: Memory): void {
+  if (!memory.content) throw new Error("Content is required");
+  if (memory.type === "core" && scopeOf(memory) !== "global") {
     throw new Error("Core memories must be global; project memories must be regular.");
   }
+}
 
-  const duplicate = findDuplicateMemory(params, allMemories(), excludeID);
-  if (duplicate) {
-    throw new Error(`Similar memory already exists: ${memoryKey(duplicate)}`);
-  }
+function assertNotDuplicate(memory: Memory): void {
+  const others = allMemories().filter((other) => other.id !== memory.id);
+  const duplicate = findDuplicateMemory(memory, others);
+  if (duplicate) throw new Error(`Similar memory already exists: ${memoryKey(duplicate)}`);
 }
 
 function dedupeMemoryCandidates(candidates: MemoryCandidate[], memories: Memory[]): MemoryCandidate[] {
   const accepted: MemoryCandidate[] = [];
-  const acceptedMemories: Memory[] = [];
+  const known = [...memories];
   for (const candidate of candidates) {
-    if (isDuplicateMemoryCandidate(candidate, [...memories, ...acceptedMemories])) continue;
+    if (findDuplicateMemory(candidate, known)) continue;
     accepted.push(candidate);
-    acceptedMemories.push({
+    known.push({
       id: `${candidate.scope}:candidate`,
       content: candidate.content,
       key: candidate.key,
@@ -380,51 +330,13 @@ function dedupeMemoryCandidates(candidates: MemoryCandidate[], memories: Memory[
   return accepted;
 }
 
-function saveMemoryRecord(cwd: string, params: { content: string; key?: string; type?: MemoryType; scope?: MemoryScope }): Memory {
-  const scope = params.scope ?? "local";
-  const type = params.type ?? "regular";
-  assertMemoryWrite({ content: params.content, key: params.key, type, scope });
-
-  const memory: Memory = {
-    id: makeId(scope),
-    content: params.content.trim(),
-    key: params.key?.trim() || undefined,
-    type,
-    timestamp: new Date().toISOString(),
-  };
-
-  if (scope === "global") {
-    globalMemories.push(memory);
-    saveMemories(GLOBAL_FILE, globalMemories);
-  } else {
-    localMemories.push(memory);
-    saveMemories(localFile(cwd), localMemories);
-  }
-
-  sessionNewCount++;
-  refreshStatus();
-  return memory;
-}
-
-const MEMORY_SCAN_SYSTEM_PROMPT = `You are a conservative memory curation assistant. Given conversation history, the memories extension's save policy, and existing memories, propose only high-confidence durable memories worth saving.
-
-Rules:
-- Follow the provided memory save policy exactly; it is the source of truth.
-- This scan has no direct repository access. Do not claim to have verified a canonical source unless that evidence appears in the supplied conversation.
-- The repository is not the memory system. Reject project rules, architecture, product decisions, implementation recipes, plans, bug histories, build instructions, and facts already available in canonical files.
-- Prefer [] over a weak candidate. Most conversations should produce no memory.
-- Output ONLY a valid JSON array. No preamble, no explanation, no markdown — just the JSON array.
-- Each object in the array must have: content, key, type, scope, and rationale.
-- content must be one concise sentence.
-- key must be a short kebab-case slug.
-- type must be "core" or "regular".
-- scope must be "global" or "local".
-- Do not propose duplicates or near-duplicates of existing memories.
-- If there are no strong candidates, output [].`;
+// ═══════════════════════════════════════════════════════════════════════════════
+// Conversation scan
+// ═══════════════════════════════════════════════════════════════════════════════
 
 type ScanModel = NonNullable<ExtensionCommandContext["model"]>;
 
-function responseText(response: Awaited<ReturnType<typeof completeSimple>>): string {
+function responseText(response: AssistantMessage): string {
   return response.content
     .filter((content): content is { type: "text"; text: string } => content.type === "text")
     .map((content) => content.text)
@@ -461,13 +373,14 @@ function parseJsonArray(text: string): unknown[] {
 }
 
 function isMemoryCandidate(value: unknown): value is MemoryCandidate {
+  if (!value || typeof value !== "object") return false;
   const candidate = value as Partial<MemoryCandidate>;
   return (
     typeof candidate.content === "string" &&
     candidate.content.trim().length > 0 &&
     (candidate.key === undefined || typeof candidate.key === "string") &&
-    (candidate.type === "core" || candidate.type === "regular") &&
     (candidate.scope === "global" || candidate.scope === "local") &&
+    (candidate.type === "regular" || (candidate.type === "core" && candidate.scope === "global")) &&
     (candidate.rationale === undefined || typeof candidate.rationale === "string")
   );
 }
@@ -501,12 +414,11 @@ async function generateWithLoader<T>(
 }
 
 async function generateMemoryCandidates(input: {
+  ctx: ExtensionContext;
   model: ScanModel;
-  apiKey: string;
-  headers?: ProviderHeaders;
   conversationText: string;
   existingMemories: Memory[];
-  signal?: AbortSignal;
+  signal: AbortSignal;
   reasoning?: ThinkingLevel;
 }): Promise<MemoryCandidate[] | null> {
   const existing = input.existingMemories
@@ -524,16 +436,13 @@ async function generateMemoryCandidates(input: {
     timestamp: Date.now(),
   };
 
-  const response = await completeSimple(
-    input.model,
-    { systemPrompt: MEMORY_SCAN_SYSTEM_PROMPT, messages: [userMessage] },
-    {
-      apiKey: input.apiKey,
-      headers: input.headers,
-      signal: input.signal,
-      ...(input.reasoning ? { reasoning: input.reasoning } : {}),
-    },
-  );
+  const response = await input.ctx.modelRegistry
+    .streamSimple(
+      input.model,
+      { systemPrompt: MEMORY_SCAN_SYSTEM_PROMPT, messages: [userMessage] },
+      { signal: input.signal, reasoning: input.reasoning },
+    )
+    .result();
 
   if (response.stopReason === "aborted") return null;
   if (response.stopReason === "error") throw new Error(response.errorMessage ?? "Memory scan failed");
@@ -581,24 +490,13 @@ async function reviewMemoryCandidates(ctx: ExtensionContext, candidates: MemoryC
 
 async function scanConversationForMemories(input: {
   ctx: ExtensionContext;
-  cwd: string;
   model: ScanModel;
-  apiKey: string;
-  headers?: ProviderHeaders;
   conversationText: string;
   reasoning?: ThinkingLevel;
 }): Promise<{ savedCount: number; candidateCount: number } | null> {
-  reloadAll(input.cwd);
+  reloadAll(input.ctx.cwd);
   const candidates = await generateWithLoader(input.ctx, "Scanning memories", (signal) =>
-    generateMemoryCandidates({
-      model: input.model,
-      apiKey: input.apiKey,
-      headers: input.headers,
-      conversationText: input.conversationText,
-      existingMemories: allMemories(),
-      signal,
-      reasoning: input.reasoning,
-    }),
+    generateMemoryCandidates({ ...input, existingMemories: allMemories(), signal }),
   );
 
   if (candidates === null) return null;
@@ -606,9 +504,7 @@ async function scanConversationForMemories(input: {
   const selected = await reviewMemoryCandidates(input.ctx, filtered);
   if (selected === null) return null;
 
-  for (const candidate of selected) {
-    saveMemoryRecord(input.cwd, candidate);
-  }
+  for (const candidate of selected) await addMemory(input.ctx, candidate);
 
   return { savedCount: selected.length, candidateCount: filtered.length };
 }
@@ -647,46 +543,31 @@ function formatMemoryContent(memories: Memory[], total: number): string {
   return `${memories.length} memories${suffix}:\n\n${lines.join("\n")}`;
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// In-memory cache & session state
-// ═══════════════════════════════════════════════════════════════════════════════
-
-let globalMemories: Memory[] = [];
-let localMemories: Memory[] = [];
-let memorySettings: MemorySettings = { disabledGlobalMemoryIds: [] };
-let sessionNewCount = 0; // memories added this session
-let currentCtx: ExtensionContext | null = null;
-
-function reloadAll(cwd: string): void {
-  globalMemories = loadMemories(GLOBAL_FILE);
-  localMemories = loadMemories(localFile(cwd));
-  memorySettings = loadMemorySettings(cwd);
-}
-
 function storedMemories(): Memory[] {
-  return [...globalMemories, ...localMemories];
+  return [...cache.global, ...cache.local];
 }
 
 function allMemories(): Memory[] {
   return [
-    ...globalMemories.filter((memory) => !isGlobalMemoryDisabled(memorySettings, memory.id)),
-    ...localMemories,
+    ...cache.global.filter((memory) => !isGlobalMemoryDisabled(memorySettings, memory.id)),
+    ...cache.local,
   ];
 }
 
 function stats() {
-  const all = allMemories();
-  const core = all.filter((m) => m.type === "core").length;
-  const regular = all.filter((m) => m.type === "regular").length;
-  const global_ = all.filter((m) => m.id.startsWith("global:")).length;
-  const local_ = all.filter((m) => m.id.startsWith("local:")).length;
-  const disabled = globalMemories.filter((memory) => isGlobalMemoryDisabled(memorySettings, memory.id)).length;
-  return { core, regular, global: global_, local: local_, disabled, total: all.length };
+  const active = allMemories();
+  const core = active.filter((memory) => memory.type === "core").length;
+  return {
+    core,
+    regular: active.length - core,
+    disabled: storedMemories().length - active.length,
+    total: active.length,
+  };
 }
 
 function findGlobalMemories(identifier: string): Memory[] {
-  const exact = globalMemories.find((memory) => memory.id === identifier);
-  return exact ? [exact] : globalMemories.filter((memory) => memory.key === identifier);
+  const exact = cache.global.find((memory) => memory.id === identifier);
+  return exact ? [exact] : cache.global.filter((memory) => memory.key === identifier);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -710,10 +591,9 @@ function renderStatus(theme: Theme, newCount: number): string {
   return line;
 }
 
-function refreshStatus(): void {
-  if (!currentCtx || !currentCtx.hasUI) return;
-  const text = renderStatus(currentCtx.ui.theme, sessionNewCount);
-  currentCtx.ui.setStatus("memories", text || undefined);
+function refreshStatus(ctx: ExtensionContext): void {
+  if (!ctx.hasUI) return;
+  ctx.ui.setStatus("memories", renderStatus(ctx.ui.theme, sessionNewCount) || undefined);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -821,16 +701,6 @@ const ReadParams = Type.Object({
       description: "Memory keys/titles/slugs to read",
     }),
   ),
-  slugs: Type.Optional(
-    Type.Array(Type.String(), {
-      description: "Alias for keys",
-    }),
-  ),
-  key: Type.Optional(
-    Type.String({
-      description: "Single key/title/slug to read",
-    }),
-  ),
   query: Type.Optional(
     Type.String({
       description: "Fuzzy search term — tokens are matched against content and key",
@@ -851,7 +721,7 @@ const ReadParams = Type.Object({
       description: "Max results to return. Default: 0 (no cap).",
     }),
   ),
-});
+}, { additionalProperties: false });
 
 const DeleteParams = Type.Object({
   id: Type.Optional(
@@ -900,7 +770,7 @@ const UpdateParams = Type.Object({
 class MemoriesList {
   private memories: Memory[];
   private theme: Theme;
-  private cwd: string;
+  private ctx: ExtensionContext;
   private requestRender: () => void;
   private onClose: () => void;
   private selected = 0;
@@ -911,13 +781,13 @@ class MemoriesList {
   constructor(options: {
     memories: Memory[];
     theme: Theme;
-    cwd: string;
+    ctx: ExtensionContext;
     requestRender: () => void;
     onClose: () => void;
   }) {
     this.memories = this.orderMemories(options.memories);
     this.theme = options.theme;
-    this.cwd = options.cwd;
+    this.ctx = options.ctx;
     this.requestRender = options.requestRender;
     this.onClose = options.onClose;
   }
@@ -937,150 +807,64 @@ class MemoriesList {
     });
   }
 
-  private reload(): void {
-    reloadAll(this.cwd);
+  private reload(selectId?: string): void {
+    reloadAll(this.ctx.cwd);
     this.memories = this.orderMemories(storedMemories());
-    if (this.selected >= this.memories.length) {
-      this.selected = Math.max(0, this.memories.length - 1);
+    const index = this.memories.findIndex((memory) => memory.id === selectId);
+    this.selected = index !== -1 ? index : Math.max(0, Math.min(this.selected, this.memories.length - 1));
+  }
+
+  private async run(action: () => string | Promise<string>): Promise<void> {
+    try {
+      this.message = await action();
+    } catch (error) {
+      this.message = (error as Error).message;
     }
+    refreshStatus(this.ctx);
+    this.requestRender();
   }
 
   private selectedMemory(): Memory | undefined {
     return this.memories[this.selected];
   }
 
-  private toggleSelectedDisabled(): void {
-    const memory = this.selectedMemory();
-    if (!memory) return;
-
-    if (scopeOf(memory) !== "global") {
-      this.message = "Only global memories can be disabled here";
-      return;
-    }
+  private toggleDisabled(memory: Memory): string {
+    if (scopeOf(memory) !== "global") return "Only global memories can be disabled here";
 
     const disabled = !isGlobalMemoryDisabled(memorySettings, memory.id);
-    try {
-      const change = setGlobalMemoryDisabled(this.cwd, memory.id, disabled);
-      this.reload();
-      refreshStatus();
-      this.message = `${disabled ? "Disabled" : "Enabled"} ${memoryKey(memory)} here`;
-
-      if (!change.changed) {
-        this.message = `${disabled ? "Already disabled" : "Already enabled"} ${memoryKey(memory)} here`;
-      }
-    } catch (error) {
-      this.message = `Could not update memory settings: ${(error as Error).message}`;
-    }
+    setGlobalMemoryDisabled(this.ctx.cwd, memory.id, disabled);
+    this.reload(memory.id);
+    return `${disabled ? "Disabled" : "Enabled"} ${memoryKey(memory)} here`;
   }
 
-  private deleteSelected(): void {
-    const memory = this.selectedMemory();
-    if (!memory) return;
-
-    const parsed = parseId(memory.id);
-    if (!parsed) {
-      this.message = `Invalid memory id: ${memory.id}`;
-      return;
-    }
-
-    const list = parsed.scope === "global" ? globalMemories : localMemories;
-    const filePath = parsed.scope === "global" ? GLOBAL_FILE : localFile(this.cwd);
-    const idx = list.findIndex((m) => m.id === memory.id);
-    if (idx === -1) {
-      this.message = `Memory not found: ${memoryKey(memory)}`;
-      this.reload();
-      return;
-    }
-
-    const removed = list.splice(idx, 1)[0]!;
-    saveMemories(filePath, list);
-    if (parsed.scope === "global") setGlobalMemoryDisabled(this.cwd, removed.id, false);
-    this.expanded.delete(removed.id);
-    this.pendingDeleteId = undefined;
+  private async deleteMemory(id: string): Promise<string> {
+    const removed = await removeMemory(this.ctx.cwd, id);
+    this.expanded.delete(id);
     this.reload();
-    refreshStatus();
-    this.message = `Deleted ${memoryKey(removed)}`;
+    return `Deleted ${memoryKey(removed)}`;
   }
 
-  private toggleSelectedType(): void {
-    const memory = this.selectedMemory();
-    if (!memory) return;
-
-    const parsed = parseId(memory.id);
-    if (!parsed) {
-      this.message = `Invalid memory id: ${memory.id}`;
-      return;
-    }
-
-    const list = parsed.scope === "global" ? globalMemories : localMemories;
-    const filePath = parsed.scope === "global" ? GLOBAL_FILE : localFile(this.cwd);
-    const target = list.find((m) => m.id === memory.id);
-    if (!target) {
-      this.message = `Memory not found: ${memoryKey(memory)}`;
-      this.reload();
-      return;
-    }
-
-    if (target.type === "regular" && parsed.scope !== "global") {
-      this.message = "Only global memories can be core";
-      return;
-    }
-    target.type = target.type === "core" ? "regular" : "core";
-    saveMemories(filePath, list);
-    this.reload();
-    const newIndex = this.memories.findIndex((m) => m.id === target.id);
-    if (newIndex !== -1) this.selected = newIndex;
-    refreshStatus();
-    this.message = `Changed ${memoryKey(target)} to ${target.type}`;
+  private async toggleType(memory: Memory): Promise<string> {
+    const type: MemoryType = memory.type === "core" ? "regular" : "core";
+    const updated = await updateMemory(this.ctx.cwd, memory.id, { type });
+    this.reload(updated.id);
+    return `Changed ${memoryKey(updated)} to ${type}`;
   }
 
-  private switchSelectedScope(): void {
-    const memory = this.selectedMemory();
-    if (!memory) return;
-
-    const parsed = parseId(memory.id);
-    if (!parsed) {
-      this.message = `Invalid memory id: ${memory.id}`;
-      return;
-    }
-
-    const fromList = parsed.scope === "global" ? globalMemories : localMemories;
-    const toScope: MemoryScope = parsed.scope === "global" ? "local" : "global";
-    const toList = toScope === "global" ? globalMemories : localMemories;
-    const fromFile = parsed.scope === "global" ? GLOBAL_FILE : localFile(this.cwd);
-    const toFile = toScope === "global" ? GLOBAL_FILE : localFile(this.cwd);
-    const idx = fromList.findIndex((m) => m.id === memory.id);
-    if (idx === -1) {
-      this.message = `Memory not found: ${memoryKey(memory)}`;
-      this.reload();
-      return;
-    }
-
-    if (toScope === "local" && memory.type === "core") {
-      this.message = "Make it regular before moving it to the project";
-      return;
-    }
-    const [removed] = fromList.splice(idx, 1);
-    const moved: Memory = { ...removed!, id: makeId(toScope) };
-    toList.push(moved);
-    saveMemories(fromFile, fromList);
-    saveMemories(toFile, toList);
-    if (parsed.scope === "global") setGlobalMemoryDisabled(this.cwd, memory.id, false);
-
+  private async switchScope(memory: Memory): Promise<string> {
+    const toScope: MemoryScope = scopeOf(memory) === "global" ? "local" : "global";
+    const moved = await moveMemory(this.ctx.cwd, memory.id, toScope);
     if (this.expanded.delete(memory.id)) this.expanded.add(moved.id);
-    this.pendingDeleteId = undefined;
-    this.reload();
-    const newIndex = this.memories.findIndex((m) => m.id === moved.id);
-    if (newIndex !== -1) this.selected = newIndex;
-    refreshStatus();
-    this.message = `Moved ${memoryKey(moved)} to ${toScope === "global" ? "global" : "project"}`;
+    this.reload(moved.id);
+    return `Moved ${memoryKey(moved)} to ${SCOPE_LABELS[toScope]}`;
   }
 
   handleInput(data: string): void {
     if (this.pendingDeleteId) {
       if (matchesKey(data, "y") || data === "Y") {
-        this.deleteSelected();
-        this.requestRender();
+        const id = this.pendingDeleteId;
+        this.pendingDeleteId = undefined;
+        void this.run(() => this.deleteMemory(id));
         return;
       }
       if (
@@ -1137,29 +921,19 @@ class MemoriesList {
       return;
     }
 
-    if (matchesKey(data, "t")) {
-      this.toggleSelectedType();
-      this.requestRender();
-      return;
-    }
-
-    if (matchesKey(data, "x")) {
-      this.toggleSelectedDisabled();
-      this.requestRender();
-      return;
-    }
-
-    if (matchesKey(data, "s")) {
-      this.switchSelectedScope();
-      this.requestRender();
-      return;
-    }
-
     if (matchesKey(data, "r")) {
-      this.reload();
-      this.message = "Reloaded memories";
-      this.requestRender();
+      void this.run(() => {
+        this.reload();
+        return "Reloaded memories";
+      });
+      return;
     }
+
+    const memory = this.selectedMemory();
+    if (!memory) return;
+    if (matchesKey(data, "t")) void this.run(() => this.toggleType(memory));
+    if (matchesKey(data, "x")) void this.run(() => this.toggleDisabled(memory));
+    if (matchesKey(data, "s")) void this.run(() => this.switchScope(memory));
   }
 
   render(width: number): string[] {
@@ -1295,21 +1069,21 @@ class MemoriesPreview {
 // Extension entry point
 // ═══════════════════════════════════════════════════════════════════════════════
 
+function textResult(text: string) {
+  return { content: [{ type: "text" as const, text }], details: undefined };
+}
+
 export default function (pi: ExtensionAPI) {
   // ── Session lifecycle ──────────────────────────────────────────────────
 
   pi.on("session_start", async (_event, ctx) => {
-    currentCtx = ctx;
     sessionNewCount = 0;
     reloadAll(ctx.cwd);
-
-    refreshStatus();
+    refreshStatus(ctx);
   });
 
-  pi.on("session_shutdown", () => {
-    if (currentCtx?.hasUI) {
-      currentCtx.ui.setStatus("memories", undefined);
-    }
+  pi.on("session_shutdown", (_event, ctx) => {
+    if (ctx.hasUI) ctx.ui.setStatus("memories", undefined);
   });
 
   // ── Context injection ──────────────────────────────────────────────────
@@ -1317,90 +1091,10 @@ export default function (pi: ExtensionAPI) {
   pi.on("before_agent_start", async (event, ctx) => {
     // Reload to catch any external changes
     reloadAll(ctx.cwd);
-
-    const section = buildMemoriesSection();
-    if (!section) return;
-
-    event.systemPromptOptions.sections.memories = section;
+    event.systemPromptOptions.sections.memories = buildMemoriesSection();
   });
 
-  // ── Inter-extension service API ────────────────────────────────────────
-
-  const handleMemoryServiceRequest = (raw: unknown) => {
-    void (async () => {
-      const request = raw as {
-        id?: string;
-        action?: string;
-        cwd?: string;
-        candidate?: MemoryCandidate;
-        candidates?: MemoryCandidate[];
-        conversationText?: string;
-        model?: ScanModel;
-        apiKey?: string;
-        headers?: Record<string, string>;
-        reasoning?: ThinkingLevel;
-      };
-      if (!request.id) return;
-      const reply = (payload: unknown) => pi.events.emit(`memories:response:${request.id}`, payload);
-
-      try {
-        const cwd = request.cwd ?? currentCtx?.cwd;
-        if (!cwd) throw new Error("cwd is required");
-
-        if (request.action === "policy") {
-          reply({ ok: true, policy: MEMORY_SAVE_GUIDELINES });
-          return;
-        }
-
-        reloadAll(cwd);
-
-        if (request.action === "list") {
-          reply({ ok: true, memories: allMemories() });
-          return;
-        }
-
-        if (request.action === "filter-candidates") {
-          reply({ ok: true, candidates: dedupeMemoryCandidates(request.candidates ?? [], allMemories()) });
-          return;
-        }
-
-        if (request.action === "save") {
-          if (!request.candidate) throw new Error("candidate is required");
-          const memory = saveMemoryRecord(cwd, request.candidate);
-          reply({ ok: true, memory });
-          return;
-        }
-
-        if (request.action === "scan-text") {
-          if (!currentCtx?.hasUI) throw new Error("memory scan requires interactive UI");
-          if (!request.conversationText) throw new Error("conversationText is required");
-          if (!request.model) throw new Error("model is required");
-          if (!request.apiKey) throw new Error("apiKey is required");
-
-          const result = await scanConversationForMemories({
-            ctx: currentCtx,
-            cwd,
-            model: request.model,
-            apiKey: request.apiKey,
-            headers: request.headers,
-            conversationText: request.conversationText,
-            reasoning: request.reasoning,
-          });
-          reply({ ok: true, ...(result ?? { savedCount: 0, candidateCount: 0, cancelled: true }) });
-          return;
-        }
-
-        throw new Error(`Unknown memories action: ${request.action ?? "(missing)"}`);
-      } catch (error) {
-        reply({ ok: false, error: (error as Error).message });
-      }
-    })();
-  };
-
-  pi.events.on("memories:request", handleMemoryServiceRequest);
-  pi.events.on("memories:request:v2", handleMemoryServiceRequest);
-
-  // ── Tool: save_memory ──────────────────────────────────────────────────
+  // ── Tools ──────────────────────────────────────────────────────────────
 
   pi.registerTool({
     exposure: "codemode",
@@ -1409,431 +1103,93 @@ export default function (pi: ExtensionAPI) {
     description:
       "Save a high-confidence durable memory about the user — preferences, facts, " +
       "conventions, decisions, or hard-won lessons. Use without asking only when it meets the memory policy.",
-    promptSnippet: "Save a durable preference, convention, correction, or hard-won lesson",
-    promptGuidelines: MEMORY_SAVE_GUIDELINES,
     parameters: SaveParams,
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      currentCtx = ctx;
-      const memory = saveMemoryRecord(ctx.cwd, {
+      const memory = await addMemory(ctx, {
         content: params.content,
         key: params.key,
         type: params.type ?? "regular",
         scope: params.scope ?? "local",
       });
-
-      const scopeLabel = scopeOf(memory) === "global" ? "global" : "project";
-      const typeLabel = memory.type === "core" ? "core" : "regular";
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Saved ${typeLabel} memory [${scopeLabel}]: "${memory.content}"`,
-          },
-        ],
-        details: { memory },
-      };
-    },
-
-    renderCall(args, theme, _context) {
-      const content = typeof args.content === "string" ? args.content : "";
-      const preview =
-        content.length > 60 ? content.slice(0, 57) + "..." : content;
-      const scope = (args.scope as string) ?? "local";
-      const memType = (args.type as string) ?? "regular";
-      const badges = [
-        theme.fg("dim", scope),
-        memType === "core" ? theme.fg("accent", "core") : theme.fg("dim", "regular"),
-      ].join("·");
-      return new Text(
-        theme.fg("toolTitle", theme.bold("save_memory ")) +
-          theme.fg("muted", `"${preview}"  ${badges}`),
-        0,
-        0,
-      );
-    },
-
-    renderResult(result, _options, theme, _context) {
-      const text = result.content[0];
-      return new Text(
-        theme.fg("success", "✓ ") +
-          (text?.type === "text" ? theme.fg("muted", text.text) : ""),
-        0,
-        0,
-      );
+      return textResult(`Saved ${memory.type} memory [${SCOPE_LABELS[scopeOf(memory)]}]: "${memory.content}"`);
     },
   });
-
-  // ── Shared memory read/list executors ───────────────────────────────
-
-  async function executeListMemories(params: MemorySelectionParams, ctx: ExtensionContext) {
-    reloadAll(ctx.cwd);
-    const { results, total } = selectWithLimit(params);
-    return {
-      content: [{ type: "text" as const, text: formatMemoryList(results, total) }],
-      details: {
-        results: results.map((memory) => ({
-          id: memory.id,
-          key: memory.key,
-          type: memory.type,
-          scope: scopeOf(memory),
-          timestamp: memory.timestamp,
-        })),
-        count: results.length,
-        total,
-      },
-    };
-  }
-
-  async function executeReadMemories(params: MemorySelectionParams, ctx: ExtensionContext) {
-    reloadAll(ctx.cwd);
-    const { results, total } = selectWithLimit(params);
-    return {
-      content: [{ type: "text" as const, text: formatMemoryContent(results, total) }],
-      details: { results, count: results.length, total },
-    };
-  }
-
-  function renderMemorySearchCall(toolName: string, args: { query?: unknown; key?: unknown; keys?: unknown; slugs?: unknown; ids?: unknown }, theme: Theme) {
-    let label = `${toolName} `;
-    if (typeof args.query === "string") label += theme.fg("muted", `"${args.query}"`);
-    else if (typeof args.key === "string") label += theme.fg("muted", args.key);
-    else if (Array.isArray(args.keys) && args.keys.length > 0) label += theme.fg("muted", args.keys.join(", "));
-    else if (Array.isArray(args.slugs) && args.slugs.length > 0) label += theme.fg("muted", args.slugs.join(", "));
-    else if (Array.isArray(args.ids) && args.ids.length > 0) label += theme.fg("dim", `${args.ids.length} id(s)`);
-    else label += theme.fg("dim", "all");
-    return new Text(theme.fg("toolTitle", theme.bold(label)), 0, 0);
-  }
-
-  function renderMemoryCount(result: { details?: unknown }, theme: Theme, noun = "memories") {
-    const details = result.details as { count?: number; total?: number } | undefined;
-    const count = details?.count ?? 0;
-    const total = details?.total;
-    const suffix = total !== undefined && total !== count ? ` of ${total}` : "";
-    return new Text(theme.fg("success", "✓ ") + theme.fg("muted", `${count}${suffix} ${noun}`), 0, 0);
-  }
-
-  function renderMemoryReadResult(result: { details?: unknown }, theme: Theme) {
-    const details = result.details as {
-      count?: number;
-      total?: number;
-      results?: Array<{ id?: string; key?: string }>;
-    } | undefined;
-    const count = details?.count ?? 0;
-    const total = details?.total;
-    const suffix = total !== undefined && total !== count ? ` of ${total}` : "";
-    const names = (details?.results ?? []).map((memory) => memory.key || memory.id || "(unnamed)");
-    const namesSuffix = names.length > 0 ? `: ${names.join(", ")}` : "";
-    return new Text(theme.fg("success", "✓ ") + theme.fg("muted", `${count}${suffix} memories read${namesSuffix}`), 0, 0);
-  }
-
-  // ── Tool: list_memories ────────────────────────────────────────────────
 
   pi.registerTool({
     exposure: "codemode",
     name: "list_memories",
     label: "List Memories",
     description: "List saved memories as a slim key/title index. Supports fuzzy search without returning full content.",
-    promptSnippet: "List saved memory keys/titles with optional fuzzy search",
-    promptGuidelines: [
-      "Use list_memories to inspect available memories without loading full content.",
-      "Use list_memories with no query to list all memory keys/titles.",
-      "Use list_memories with a short fuzzy query to find candidate keys before calling read_memories.",
-    ],
     parameters: ListParams,
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      return executeListMemories(params, ctx);
-    },
-
-    renderCall(args, theme, _context) {
-      return renderMemorySearchCall("list_memories", args, theme);
-    },
-
-    renderResult(result, _options, theme, _context) {
-      return renderMemoryCount(result, theme, "memories listed");
+      reloadAll(ctx.cwd);
+      const { key, ...filters } = params;
+      const { results, total } = selectMemories({ ...filters, keys: key ? [key] : undefined });
+      return textResult(formatMemoryList(results, total));
     },
   });
-
-  // ── Tool: read_memories ────────────────────────────────────────────────
 
   pi.registerTool({
     exposure: "codemode",
     name: "read_memories",
     label: "Read Memories",
-    description: "Read full memory content by id, key/title/slug, or fuzzy query.",
-    promptSnippet: "Read full saved memory content by key/title/slug, id, or fuzzy search",
-    promptGuidelines: [
-      "Use read_memories when you need full memory content. Prefer exact keys/slugs from the system prompt or list_memories.",
-      "Use read_memories with keys or slugs when possible; use query only when the exact key is unknown.",
-    ],
+    description: "Read full memory content by id, key/title/slug, or fuzzy query. Prefer exact keys; use query only when the key is unknown.",
     parameters: ReadParams,
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      return executeReadMemories(params, ctx);
-    },
-
-    renderCall(args, theme, _context) {
-      return renderMemorySearchCall("read_memories", args, theme);
-    },
-
-    renderResult(result, _options, theme, _context) {
-      return renderMemoryReadResult(result, theme);
+      reloadAll(ctx.cwd);
+      const { results, total } = selectMemories(params);
+      return textResult(formatMemoryContent(results, total));
     },
   });
-
-  // ── Tool: delete_memory ────────────────────────────────────────────────
 
   pi.registerTool({
     exposure: "codemode",
     name: "delete_memory",
     label: "Delete Memory",
-    description: "Delete a memory by its ID, or delete all memories matching a key.",
-    promptSnippet: "Delete a saved memory by ID or key",
-    promptGuidelines: [
-      "Use delete_memory when the user asks to forget something or when a memory is no longer accurate.",
-    ],
+    description: "Delete a memory by its ID, or delete all memories matching a key. Use when the user asks to forget something or a memory is no longer accurate.",
     parameters: DeleteParams,
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      // Key-based deletion
-      if (!params.id && params.key) {
-        const scopes =
-          params.scope === "global"
-            ? ["global"]
-            : params.scope === "local"
-              ? ["local"]
-              : ["global", "local"];
-
-        const deleted: Memory[] = [];
-
-        for (const scope of scopes) {
-          const list = scope === "global" ? globalMemories : localMemories;
-          const filePath =
-            scope === "global" ? GLOBAL_FILE : localFile(ctx.cwd);
-          const matches = list.filter((m) => m.key === params.key);
-          if (matches.length > 0) {
-            for (const m of matches) {
-              const idx = list.indexOf(m);
-              if (idx !== -1) list.splice(idx, 1);
-              deleted.push(m);
-            }
-            saveMemories(filePath, list);
-          }
-        }
-
-        currentCtx = ctx;
-        refreshStatus();
-
-        if (deleted.length === 0) {
-          return {
-            content: [
-              {
-                type: "text",
-                text: `No memories found with key "${params.key}".`,
-              },
-            ],
-            details: { deleted: [], count: 0 },
-          };
-        }
-
-        const summaries = deleted.map((m) => `"${m.content}"`).join(", ");
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Deleted ${deleted.length} memories with key "${params.key}": ${summaries}`,
-            },
-          ],
-          details: { deleted, count: deleted.length },
-        };
+      if (params.id) {
+        const removed = await removeMemory(ctx.cwd, params.id);
+        refreshStatus(ctx);
+        return textResult(`Deleted memory: "${removed.content}"`);
       }
+      if (!params.key) throw new Error("Provide either an id or a key to delete.");
 
-      // ID-based deletion
-      if (!params.id) {
-        return {
-          content: [{ type: "text", text: "Provide either an id or a key to delete." }],
-          details: { error: "missing_params" },
-        };
-      }
-
-      const parsed = parseId(params.id);
-      if (!parsed) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Invalid memory ID "${params.id}". IDs look like "global:<uuid>" or "local:<uuid>".`,
-            },
-          ],
-          details: { error: "invalid_id" },
-        };
-      }
-
-      let list: Memory[];
-      let filePath: string;
-
-      if (parsed.scope === "global") {
-        list = globalMemories;
-        filePath = GLOBAL_FILE;
-      } else {
-        list = localMemories;
-        filePath = localFile(ctx.cwd);
-      }
-
-      const idx = list.findIndex((m) => m.id === params.id);
-      if (idx === -1) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Memory "${params.id}" not found.`,
-            },
-          ],
-          details: { error: "not_found" },
-        };
-      }
-
-      const removed = list.splice(idx, 1)[0]!;
-      saveMemories(filePath, list);
-
-      currentCtx = ctx;
-      refreshStatus();
-
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Deleted memory: "${removed.content}"`,
-          },
-        ],
-        details: { deleted: removed },
-      };
-    },
-
-    renderCall(args, theme, _context) {
-      const shortId =
-        typeof args.id === "string" ? args.id.slice(0, 20) + "..." : "";
-      return new Text(
-        theme.fg("toolTitle", theme.bold("delete_memory ")) +
-          theme.fg("dim", shortId),
-        0,
-        0,
+      reloadAll(ctx.cwd);
+      const scope = params.scope ?? "both";
+      const matches = storedMemories().filter(
+        (memory) => memory.key === params.key && (scope === "both" || scopeOf(memory) === scope),
       );
-    },
+      if (matches.length === 0) throw new Error(`No memories found with key "${params.key}".`);
 
-    renderResult(result, _options, theme, _context) {
-      const text = result.content[0];
-      return new Text(
-        theme.fg("success", "✓ ") +
-          (text?.type === "text" ? theme.fg("muted", text.text) : ""),
-        0,
-        0,
-      );
+      for (const memory of matches) await removeMemory(ctx.cwd, memory.id);
+      refreshStatus(ctx);
+      const summaries = matches.map((memory) => `"${memory.content}"`).join(", ");
+      return textResult(`Deleted ${matches.length} memories with key "${params.key}": ${summaries}`);
     },
   });
-
-  // ── Tool: update_memory ────────────────────────────────────────────────
 
   pi.registerTool({
     exposure: "codemode",
     name: "update_memory",
     label: "Update Memory",
-    description: "Update the content, key, or type of an existing memory.",
-    promptSnippet: "Update a saved memory",
-    promptGuidelines: [
-      "Use update_memory when a user preference changes or when a memory needs to be refined or corrected.",
-    ],
+    description: "Update the content, key, or type of an existing memory. Use when a preference changes or a memory needs correcting.",
     parameters: UpdateParams,
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const parsed = parseId(params.id);
-      if (!parsed) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Invalid memory ID "${params.id}".`,
-            },
-          ],
-          details: { error: "invalid_id" },
-        };
-      }
+      const changes: MemoryChanges = {};
+      if (params.content !== undefined) changes.content = params.content.trim();
+      if (params.key !== undefined) changes.key = params.key.trim() || undefined;
+      if (params.type !== undefined) changes.type = params.type;
 
-      let list: Memory[];
-      let filePath: string;
-
-      if (parsed.scope === "global") {
-        list = globalMemories;
-        filePath = GLOBAL_FILE;
-      } else {
-        list = localMemories;
-        filePath = localFile(ctx.cwd);
-      }
-
-      const memory = list.find((m) => m.id === params.id);
-      if (!memory) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Memory "${params.id}" not found.`,
-            },
-          ],
-          details: { error: "not_found" },
-        };
-      }
-
-      const nextContent = params.content !== undefined ? params.content.trim() : memory.content;
-      const nextKey = params.key !== undefined ? params.key.trim() || undefined : memory.key;
-      const nextType = params.type !== undefined ? params.type : memory.type;
-      const nextScope = parsed.scope;
-      assertMemoryWrite(
-        { content: nextContent, key: nextKey, type: nextType, scope: nextScope },
-        memory.id,
-      );
-
-      memory.content = nextContent;
-      memory.key = nextKey;
-      memory.type = nextType;
-
-      saveMemories(filePath, list);
-
-      currentCtx = ctx;
-      refreshStatus();
-
-      const scopeLabel = parsed.scope === "global" ? "global" : "project";
-      const typeLabel = memory.type === "core" ? "core" : "regular";
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Updated ${typeLabel} memory [${scopeLabel}]: "${memory.content}"`,
-          },
-        ],
-        details: { memory },
-      };
-    },
-
-    renderCall(args, theme, _context) {
-      const shortId =
-        typeof args.id === "string" ? args.id.slice(0, 20) + "..." : "";
-      return new Text(
-        theme.fg("toolTitle", theme.bold("update_memory ")) +
-          theme.fg("dim", shortId),
-        0,
-        0,
-      );
-    },
-
-    renderResult(result, _options, theme, _context) {
-      const text = result.content[0];
-      return new Text(
-        theme.fg("success", "✓ ") +
-          (text?.type === "text" ? theme.fg("muted", text.text) : ""),
-        0,
-        0,
-      );
+      const memory = await updateMemory(ctx.cwd, params.id, changes);
+      refreshStatus(ctx);
+      return textResult(`Updated ${memory.type} memory [${SCOPE_LABELS[scopeOf(memory)]}]: "${memory.content}"`);
     },
   });
 
@@ -1868,10 +1224,10 @@ export default function (pi: ExtensionAPI) {
         const lines = [
           `${s.total} active memories (${s.core} core, ${s.regular} regular)${disabledSuffix}`,
           ...memories.map((m) => {
-            const scope = m.id.startsWith("global:") ? "global" : "project";
+            const scope = scopeOf(m);
             const disabled = scope === "global" && isGlobalMemoryDisabled(memorySettings, m.id);
             const typeStr = m.type === "core" ? " [core]" : "";
-            return `  [${scope}${disabled ? " disabled" : ""}]${typeStr} ${m.id.slice(0, 28)}…: ${m.content}`;
+            return `  [${SCOPE_LABELS[scope]}${disabled ? " disabled" : ""}]${typeStr} ${m.id.slice(0, 28)}…: ${m.content}`;
           }),
         ];
         ctx.ui.notify(lines.join("\n"), "info");
@@ -1882,7 +1238,7 @@ export default function (pi: ExtensionAPI) {
         return new MemoriesList({
           memories,
           theme,
-          cwd: ctx.cwd,
+          ctx,
           requestRender: () => tui.requestRender(),
           onClose: () => done(),
         });
@@ -1938,8 +1294,7 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify(`${dryRun ? `Would ${action}` : verb} ${memoryKey(memory)} here${suffix}`, "info");
         if (!dryRun) {
           reloadAll(ctx.cwd);
-          currentCtx = ctx;
-          refreshStatus();
+          refreshStatus(ctx);
         }
         return;
       }
@@ -1960,21 +1315,12 @@ export default function (pi: ExtensionAPI) {
           return;
         }
 
-        const auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
-        if (!auth.ok || !auth.apiKey) {
-          ctx.ui.notify(auth.ok ? `No API key for ${ctx.model.provider}` : auth.error, "error");
-          return;
-        }
-
         const thinking = pi.getThinkingLevel();
         const result = await scanConversationForMemories({
           ctx,
-          cwd: ctx.cwd,
           model: ctx.model,
-          apiKey: auth.apiKey,
-          headers: auth.headers,
           conversationText: serializeConversation(convertToLlm(messages)),
-          reasoning: thinking === "off" ? undefined : (thinking as ThinkingLevel),
+          reasoning: thinking === "off" ? undefined : thinking,
         });
 
         if (result === null) {
@@ -2002,7 +1348,7 @@ export default function (pi: ExtensionAPI) {
       // Simple arg parsing
       let rest = args.slice(4).trim(); // remove "add "
       let scope: MemoryScope = "local";
-      let type: "core" | "regular" = "regular";
+      let type: MemoryType = "regular";
       let key: string | undefined;
 
       while (rest.startsWith("--")) {
@@ -2031,8 +1377,7 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      currentCtx = ctx;
-      saveMemoryRecord(ctx.cwd, { content, key, type, scope });
+      await addMemory(ctx, { content, key, type, scope });
 
       ctx.ui.notify(`Saved: "${content}"`, "info");
     },
