@@ -44,7 +44,7 @@ import {
   loadMemorySettings,
   setGlobalMemoryDisabled,
   type MemorySettings,
-} from "./memory-settings.ts";
+} from "./settings.ts";
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // Types
@@ -630,10 +630,6 @@ function getScanMessages(branch: SessionEntry[]): AgentMessage[] {
   return branch.map(entryToMessage).filter((message) => message !== undefined);
 }
 
-function serializeBranch(branch: SessionEntry[]): string {
-  return serializeConversation(convertToLlm(getScanMessages(branch)));
-}
-
 function formatMemoryList(memories: Memory[], total: number): string {
   if (memories.length === 0) return "No memories found.";
   const lines = memories.map((memory) => `- ${memoryKey(memory)} [${scopeOf(memory)}, ${memory.type}]`);
@@ -752,7 +748,7 @@ function buildMemoriesSection(): string {
     lines.push(`- ${guideline}`);
   }
   lines.push("When the save criteria are met, call save_memory before the final answer.");
-  lines.push("Use list_memories to inspect available memories. Use read_memories with exact keys/ids/slugs for full content.");
+  lines.push("Call save_memory, list_memories, read_memories, update_memory and delete_memory from codemode scripts.");
 
   return lines.join("\n");
 }
@@ -1025,6 +1021,10 @@ class MemoriesList {
       return;
     }
 
+    if (target.type === "regular" && parsed.scope !== "global") {
+      this.message = "Only global memories can be core";
+      return;
+    }
     target.type = target.type === "core" ? "regular" : "core";
     saveMemories(filePath, list);
     this.reload();
@@ -1056,6 +1056,10 @@ class MemoriesList {
       return;
     }
 
+    if (toScope === "local" && memory.type === "core") {
+      this.message = "Make it regular before moving it to the project";
+      return;
+    }
     const [removed] = fromList.splice(idx, 1);
     const moved: Memory = { ...removed!, id: makeId(toScope) };
     toList.push(moved);
@@ -1399,6 +1403,7 @@ export default function (pi: ExtensionAPI) {
   // ── Tool: save_memory ──────────────────────────────────────────────────
 
   pi.registerTool({
+    exposure: "codemode",
     name: "save_memory",
     label: "Save Memory",
     description:
@@ -1525,6 +1530,7 @@ export default function (pi: ExtensionAPI) {
   // ── Tool: list_memories ────────────────────────────────────────────────
 
   pi.registerTool({
+    exposure: "codemode",
     name: "list_memories",
     label: "List Memories",
     description: "List saved memories as a slim key/title index. Supports fuzzy search without returning full content.",
@@ -1552,6 +1558,7 @@ export default function (pi: ExtensionAPI) {
   // ── Tool: read_memories ────────────────────────────────────────────────
 
   pi.registerTool({
+    exposure: "codemode",
     name: "read_memories",
     label: "Read Memories",
     description: "Read full memory content by id, key/title/slug, or fuzzy query.",
@@ -1578,6 +1585,7 @@ export default function (pi: ExtensionAPI) {
   // ── Tool: delete_memory ────────────────────────────────────────────────
 
   pi.registerTool({
+    exposure: "codemode",
     name: "delete_memory",
     label: "Delete Memory",
     description: "Delete a memory by its ID, or delete all memories matching a key.",
@@ -1728,6 +1736,7 @@ export default function (pi: ExtensionAPI) {
   // ── Tool: update_memory ────────────────────────────────────────────────
 
   pi.registerTool({
+    exposure: "codemode",
     name: "update_memory",
     label: "Update Memory",
     description: "Update the content, key, or type of an existing memory.",

@@ -8,7 +8,7 @@
   ],
   "pi": {
     "extensions": [
-      "./extensions/memories.ts"
+      "./extensions/memories/index.ts"
     ]
   },
   "peerDependencies": {
